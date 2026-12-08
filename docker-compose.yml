@@ -1,0 +1,158 @@
+x-app-env: &app-env
+  DISABLE_DOTENV: "1"
+  DATABASE_URL: ${DATABASE_URL}
+  REDIS_URL: ${REDIS_URL}
+  CELERY_BROKER_URL: ${CELERY_BROKER_URL}
+  CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND}
+  CELERY_BROKER_VISIBILITY_TIMEOUT: ${CELERY_BROKER_VISIBILITY_TIMEOUT}
+  LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+  MOCK_LLM_URL: ${MOCK_LLM_URL}
+  LLM_BASE_URL: ${LLM_BASE_URL}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL}
+  LLM_MAX_LEAD_TEXT_CHARS: ${LLM_MAX_LEAD_TEXT_CHARS:-2000}
+  LLM_CLIENT_CONNECT_TIMEOUT_SECONDS: ${LLM_CLIENT_CONNECT_TIMEOUT_SECONDS}
+  LLM_CLIENT_READ_TIMEOUT_SECONDS: ${LLM_CLIENT_READ_TIMEOUT_SECONDS}
+  LLM_CLIENT_TOTAL_TIMEOUT_SECONDS: ${LLM_CLIENT_TOTAL_TIMEOUT_SECONDS}
+  LLM_MAX_RETRIES: ${LLM_MAX_RETRIES}
+  LLM_MAX_CORRECTION_ATTEMPTS: ${LLM_MAX_CORRECTION_ATTEMPTS}
+  RETRY_BACKOFF_BASE_SECONDS: ${RETRY_BACKOFF_BASE_SECONDS:-0.1}
+  RETRY_BACKOFF_CAP_SECONDS: ${RETRY_BACKOFF_CAP_SECONDS:-30.0}
+  MOCK_CRM_URL: ${MOCK_CRM_URL}
+  CRM_CLIENT_CONNECT_TIMEOUT_SECONDS: ${CRM_CLIENT_CONNECT_TIMEOUT_SECONDS}
+  CRM_CLIENT_READ_TIMEOUT_SECONDS: ${CRM_CLIENT_READ_TIMEOUT_SECONDS}
+  CRM_CLIENT_TOTAL_TIMEOUT_SECONDS: ${CRM_CLIENT_TOTAL_TIMEOUT_SECONDS}
+  CRM_MAX_ATTEMPTS: ${CRM_MAX_ATTEMPTS}
+  CRM_ALLOWED_HOSTS: ${CRM_ALLOWED_HOSTS}
+  QUALIFY_SOFT_TIME_LIMIT_SECONDS: ${QUALIFY_SOFT_TIME_LIMIT_SECONDS}
+  QUALIFY_HARD_TIME_LIMIT_SECONDS: ${QUALIFY_HARD_TIME_LIMIT_SECONDS}
+  QUALIFY_LEASE_SECONDS: ${QUALIFY_LEASE_SECONDS}
+  STALE_INGESTED_SECONDS: ${STALE_INGESTED_SECONDS}
+  MAX_QUALIFY_ATTEMPTS: ${MAX_QUALIFY_ATTEMPTS}
+  DISPATCH_SOFT_TIME_LIMIT_SECONDS: ${DISPATCH_SOFT_TIME_LIMIT_SECONDS}
+  DISPATCH_HARD_TIME_LIMIT_SECONDS: ${DISPATCH_HARD_TIME_LIMIT_SECONDS}
+  CRM_LEASE_SECONDS: ${CRM_LEASE_SECONDS}
+  PENDING_SLA_SECONDS: ${PENDING_SLA_SECONDS}
+  RECONCILE_INTERVAL_SECONDS: ${RECONCILE_INTERVAL_SECONDS}
+  RECONCILE_BATCH_SIZE: ${RECONCILE_BATCH_SIZE}
+  WEBHOOK_MAX_BODY_BYTES: ${WEBHOOK_MAX_BODY_BYTES}
+  LOG_LEVEL: ${LOG_LEVEL}
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_APP_USER: ${POSTGRES_APP_USER}
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD}
+    ports:
+      - "5432:5432"
+    volumes:
+      - leadrelay_pgdata:/var/lib/postgresql/data
+      - ./scripts/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mock_upstreams:
+    build:
+      context: ./mock_upstreams
+    environment:
+      MOCK_LLM_FAIL_EVERY_N: ${MOCK_LLM_FAIL_EVERY_N:-0}
+      MOCK_LLM_SLOW_SECONDS: ${MOCK_LLM_SLOW_SECONDS:-11.0}
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/mock-crm/stats', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+    command: alembic upgrade head
+    environment:
+      DISABLE_DOTENV: "1"
+      DATABASE_OWNER_URL: ${DATABASE_OWNER_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      <<: *app-env
+      TEST_DATABASE_OWNER_URL: ${DATABASE_OWNER_URL}
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/srv
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock_upstreams:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: .
+    command: celery -A app.celery_app:celery_app worker --loglevel=info -Q qualification,dispatch,maintenance --concurrency=2
+    environment:
+      <<: *app-env
+    volumes:
+      - .:/srv
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mock_upstreams:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  beat:
+    build:
+      context: .
+    command: celery -A app.celery_app:celery_app beat --loglevel=info -s /tmp/celerybeat-schedule
+    environment:
+      <<: *app-env
+    volumes:
+      - .:/srv
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  leadrelay_pgdata:
